@@ -1,0 +1,32 @@
+--- a/ts_derp/src/client.rs
++++ b/ts_derp/src/client.rs
+@@ -200,19 +200,24 @@
+     // A TLS-setup failure is a transient (`dial::Error::Io`); propagate it as `Err` so the caller's
+     // reconnect loop retries, rather than `.unwrap()`-panicking and killing the region task. A
+     // reachable-but-unconnectable region is still `Ok(None)`.
+-    let Some((conn, _, addr, local_addr)) =
++    let Some((conn, server, addr, local_addr)) =
+         crate::dial::dial_region_tls_with_local(region, prefer_ipv6).await?
+     else {
+         return Ok(None);
+     };
+ 
+-    let url = Url::parse(&format!("https://{addr}/derp"))?;
++    // Keep the virtual host selected by TLS when a DERP node has a fixed dial IP.
++    let mut url = Url::parse(&format!("https://{addr}/derp"))?;
++    if !server.hostname.is_empty() {
++        url.set_host(Some(&server.hostname))?;
++    }
+ 
+     let client = ts_http_util::http1::connect(conn).await?;
+ 
+-    let resp = client
+-        .send(ts_http_util::make_upgrade_req(&url, "DERP", None)?)
+-        .await?;
++    // Go's derphttp uses GET. Leave the control protocol's POST unchanged.
++    let mut request = ts_http_util::make_upgrade_req(&url, "DERP", None)?;
++    *request.method_mut() = "GET".parse().expect("valid HTTP method");
++    let resp = client.send(request).await?;
+ 
+     let upgraded = ts_http_util::do_upgrade(resp)
+         .await

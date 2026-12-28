@@ -1,0 +1,425 @@
+--- a/crates/vpn-core/src/engine.rs
++++ b/crates/vpn-core/src/engine.rs
+@@ -19,6 +19,27 @@
+ 
+ #[derive(Debug, Default)]
+ pub struct TunnelStats {
++    pub openvpn_frames_read: AtomicU64,
++    pub openvpn_frames_read_bytes: AtomicU64,
++    pub openvpn_control_frames: AtomicU64,
++    pub openvpn_data_frames: AtomicU64,
++    pub openvpn_occ: AtomicU64,
++    pub openvpn_queued: AtomicU64,
++    pub openvpn_bad_control: AtomicU64,
++    pub openvpn_bad_frame: AtomicU64,
++    pub openvpn_missing_key: AtomicU64,
++    pub openvpn_open_failed: AtomicU64,
++    pub openvpn_bad_framing: AtomicU64,
++    pub openvpn_keepalives: AtomicU64,
++    pub openvpn_renewals: AtomicU64,
++    pub openvpn_auth_updates: AtomicU64,
++    pub openvpn_remote: AtomicU64,
++    pub openvpn_send_errors: AtomicU64,
++    pub openvpn_recv_errors: AtomicU64,
++    pub openvpn_check: std::sync::atomic::AtomicBool,
++    pub openvpn_check_sent: AtomicU64,
++    pub openvpn_check_replies: AtomicU64,
++    pub openvpn_drops: AtomicU64,
+     pub tx_packets: AtomicU64,
+     pub tx_bytes: AtomicU64,
+     pub rx_packets: AtomicU64,
+--- a/crates/vpn-openvpn/src/lib.rs
++++ b/crates/vpn-openvpn/src/lib.rs
+@@ -55,14 +55,27 @@
+ /// Rounds of dynamic challenge (`CRV1`) before giving up.
+ const MAX_CHALLENGES: usize = 3;
+ 
++type PacketObserver = dyn Fn(&[u8]) + Send + Sync;
++
+ pub struct OpenVpnEngine {
++    observer: Option<Box<PacketObserver>>,
+     profile: OpenVpnProfile,
+     session: Option<Session>,
+ }
+ 
+ impl OpenVpnEngine {
+     pub fn new(profile: OpenVpnProfile) -> Self {
+-        Self { profile, session: None }
++        Self { profile, session: None, observer: None }
++    }
++
++    pub fn observe_outbound(&mut self, observer: impl Fn(&[u8]) + Send + Sync + 'static) {
++        self.observer = Some(Box::new(observer));
++    }
++
++    pub async fn notify_exit(&mut self) {
++        if let Some(session) = self.session.as_mut() {
++            session.exit_notify().await;
++        }
+     }
+ }
+ 
+@@ -163,7 +176,7 @@
+     ) -> anyhow::Result<(Session, TunnelSettings)> {
+         let addr = Self::resolve(remote).await?;
+         info!(server = %addr, transport = ?remote.transport, "connecting to the OpenVPN server");
+-        let mut link = link::Link::open(addr, remote.transport).await?;
++        let mut link = link::Link::open(addr, remote.transport, ctx.stats.clone()).await?;
+         let tls = tls::setup(&self.profile, ctx.prompter.clone())?;
+         let wrap = crypto::Wrap::new(&self.profile)?;
+         let mut control = Control::new(wrap, tls, tls::server_name(&remote.host), !link.tcp, hello)?;
+@@ -190,6 +203,7 @@
+                 password: password.clone(),
+                 peer_info: peer_info(&self.profile),
+             };
++            ctx.stats.openvpn_remote.store(index as u64 + 1, std::sync::atomic::Ordering::Relaxed);
+             let error = match self.attempt(ctx, remote, hello).await {
+                 Ok((session, settings)) => {
+                     self.session = Some(session);
+@@ -222,7 +236,7 @@
+ 
+     async fn run(&mut self, ctx: &SessionContext, io: PacketIo) -> anyhow::Result<()> {
+         let session = self.session.as_mut().context("not connected")?;
+-        session.run(ctx, io).await
++        session.run(ctx, io, self.observer.as_deref()).await
+     }
+ 
+     async fn disconnect(&mut self) -> anyhow::Result<()> {
+--- a/crates/vpn-openvpn/src/link.rs
++++ b/crates/vpn-openvpn/src/link.rs
+@@ -35,7 +35,7 @@
+ }
+ 
+ impl Link {
+-    pub async fn open(addr: SocketAddr, transport: Transport) -> anyhow::Result<Self> {
++    pub async fn open(addr: SocketAddr, transport: Transport, stats: Arc<vpn_core::TunnelStats>) -> anyhow::Result<Self> {
+         let (tx, received) = mpsc::channel(256);
+         match transport {
+             Transport::Udp => {
+@@ -55,6 +55,11 @@
+                         // A refused datagram (ICMP) is reported, not fatal;
+                         // without a pause it would repeat at once.
+                         let failed = result.is_err();
++                        if let Ok(frame) = &result {
++                            use std::sync::atomic::Ordering::Relaxed;
++                            stats.openvpn_frames_read.fetch_add(1, Relaxed);
++                            stats.openvpn_frames_read_bytes.fetch_add(frame.len() as u64, Relaxed);
++                        }
+                         if tx.send(result).await.is_err() {
+                             return;
+                         }
+@@ -84,6 +89,11 @@
+                         .await;
+                         let end = result.is_err();
+                         let result = result.map_err(|e| e.context("the server closed the TCP connection"));
++                        if let Ok(frame) = &result {
++                            use std::sync::atomic::Ordering::Relaxed;
++                            stats.openvpn_frames_read.fetch_add(1, Relaxed);
++                            stats.openvpn_frames_read_bytes.fetch_add(frame.len() as u64, Relaxed);
++                        }
+                         if tx.send(result).await.is_err() || end {
+                             return;
+                         }
+@@ -94,12 +104,16 @@
+         }
+     }
+ 
+-    pub async fn send(&mut self, packet: &[u8]) -> anyhow::Result<()> {
++    pub async fn send(&mut self, packet: &[u8]) -> anyhow::Result<bool> {
+         match &mut self.sender {
+             Sender::Udp(socket) => {
+                 // ICMP errors of earlier datagrams surface here: not fatal.
+-                if let Err(e) = socket.send(packet).await {
+-                    tracing::debug!("UDP send: {e}");
++                match socket.send(packet).await {
++                    Ok(n) => return Ok(n == packet.len()),
++                    Err(e) => {
++                        tracing::debug!("UDP send: {e}");
++                        return Ok(false);
++                    }
+                 }
+             }
+             Sender::Tcp(write) => {
+@@ -110,6 +124,6 @@
+                 write.write_all(&framed).await.context("cannot send to the server (TCP)")?;
+             }
+         }
+-        Ok(())
++        Ok(true)
+     }
+ }
+--- a/crates/vpn-openvpn/src/session.rs
++++ b/crates/vpn-openvpn/src/session.rs
+@@ -21,6 +21,8 @@
+ /// Prefix of option-consistency messages; followed by `OCC_EXIT` when the
+ /// peer leaves.
+ const OCC: [u8; 16] = [0x28, 0x7f, 0x34, 0x6b, 0xd4, 0xef, 0x7a, 0x81, 0x2d, 0x56, 0xb8, 0xd3, 0xaf, 0xc5, 0x45, 0x9c];
++const OCC_MTU_REQUEST: u8 = 4;
++const OCC_MTU_REPLY: u8 = 5;
+ const OCC_EXIT: u8 = 6;
+ 
+ /// A UDP server that never answers is given up after this long, to try
+@@ -246,7 +248,7 @@
+     }
+ 
+     /// Carries packets until cancelled or the server goes away.
+-    pub async fn run(&mut self, ctx: &SessionContext, mut io: PacketIo) -> anyhow::Result<()> {
++    pub async fn run(&mut self, ctx: &SessionContext, mut io: PacketIo, observer: Option<&super::PacketObserver>) -> anyhow::Result<()> {
+         let mut tick = tokio::time::interval(TICK);
+         loop {
+             tokio::select! {
+@@ -254,8 +256,11 @@
+                     let packet = packet.context("the connection to the server closed")?;
+                     match packet {
+                         Ok(packet) if !packet.is_empty() => self.received(&packet, ctx, &io).await?,
+-                        Ok(_) => {}
+-                        Err(e) if !self.link.tcp => debug!("UDP: {e:#}"),
++                        Ok(_) => { ctx.stats.openvpn_bad_frame.fetch_add(1, std::sync::atomic::Ordering::Relaxed); }
++                        Err(e) if !self.link.tcp => {
++                            ctx.stats.openvpn_recv_errors.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
++                            debug!("UDP: {e:#}");
++                        }
+                         Err(e) => return Err(e.kind_unreachable()),
+                     }
+                 }
+@@ -263,14 +268,26 @@
+                     let Some(packet) = packet else { return Ok(()) };
+                     // IPv4 only: IPv6 is blocked into the tunnel interface.
+                     if packet.first().is_some_and(|b| b >> 4 == 4) {
++                        if let Some(observe) = observer {
++                            observe(&packet);
++                        }
+                         self.send_data(&packet, ctx).await?;
+                     }
+                 }
+-                _ = tick.tick() => self.timers().await?,
+-                _ = ctx.cancel.cancelled() => {
+-                    self.exit_notify().await;
+-                    return Ok(());
+-                }
++                _ = tick.tick() => {
++                    self.timers().await?;
++                    if ctx.stats.openvpn_check.swap(false, std::sync::atomic::Ordering::AcqRel) {
++                        // Only request the peer's existing size report. No MTU load packets.
++                        let request = [OCC.as_slice(), &[OCC_MTU_REQUEST]].concat();
++                        if self.seal_and_send(&request).await? {
++                            ctx.stats.openvpn_check_sent.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
++                        } else {
++                            ctx.stats.openvpn_send_errors.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
++                        }
++                    }
++                }
++                // The owner handles explicit-exit-notify after cancelling the packet loop.
++                _ = ctx.cancel.cancelled() => return Ok(()),
+             }
+             flush(&mut self.link, &mut self.control).await?;
+         }
+@@ -279,9 +296,11 @@
+     async fn received(&mut self, packet: &[u8], ctx: &SessionContext, io: &PacketIo) -> anyhow::Result<()> {
+         let (opcode, key_id) = (wire::opcode(packet[0]), wire::key_id(packet[0]));
+         if !matches!(opcode, wire::DATA_V1 | wire::DATA_V2) {
++            ctx.stats.openvpn_control_frames.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+             let events = match self.control.receive(packet) {
+                 Ok(events) => events,
+                 Err(e) if e.is::<BadPacket>() => {
++                    ctx.stats.openvpn_bad_control.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                     debug!("ignoring control packet: {e:#}");
+                     return Ok(());
+                 }
+@@ -289,8 +308,28 @@
+             };
+             for event in events {
+                 match event {
+-                    Event::KeyExchanged(id) => self.key_ready(id)?,
++                    Event::KeyExchanged(id) => {
++                        self.key_ready(id)?;
++                        ctx.stats.openvpn_renewals.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
++                    }
+                     Event::Message(text) => {
++                        // OpenVPN may renew the current login independently of a key exchange.
++                        // Only accept the credentials for this live session. Never reapply
++                        // routes or DNS from a post-connect message.
++                        if text.starts_with("PUSH_REPLY,") {
++                            let text = zeroize::Zeroizing::new(text);
++                            let mut update = Pushed::default();
++                            if update.add(&text).is_ok() {
++                                if let Some(raw) = update.auth_token.take() {
++                                    let token = zeroize::Zeroizing::new(raw);
++                                    if !token.is_empty() {
++                                        use_auth_token(&mut self.control, &token, update.auth_token_user.as_deref());
++                                        ctx.stats.openvpn_auth_updates.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
++                                    }
++                                }
++                            }
++                            continue;
++                        }
+                         if let Some(reason) = text.strip_prefix("AUTH_FAILED") {
+                             return Err(failure(
+                                 FailureKind::AuthFailed,
+@@ -305,37 +344,54 @@
+             self.last_received = Instant::now();
+             return Ok(());
+         }
++        ctx.stats.openvpn_data_frames.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+         let header_len = if opcode == wire::DATA_V2 { 4 } else { 1 };
+         if packet.len() < header_len {
++            ctx.stats.openvpn_bad_frame.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+             return Ok(());
+         }
+         let Some(keys) = self.control.key(key_id).and_then(|k| k.data.as_mut()) else {
++            ctx.stats.openvpn_drops.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
++            ctx.stats.openvpn_missing_key.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+             debug!(key_id, "data packet for a key without keys dropped");
+             return Ok(());
+         };
+         let plain = match keys.open(&packet[..header_len], &packet[header_len..]) {
+             Ok(plain) => plain,
+             Err(e) => {
++                ctx.stats.openvpn_drops.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
++                ctx.stats.openvpn_open_failed.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                 debug!("data packet dropped: {e:#}");
+                 return Ok(());
+             }
+         };
+         self.last_received = Instant::now();
+         if plain == PING {
++            ctx.stats.openvpn_keepalives.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+             return Ok(());
+         }
+         if plain.len() > OCC.len() && plain[..OCC.len()] == OCC {
++            ctx.stats.openvpn_occ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
++            if plain.len() == OCC.len() + 5 && plain[OCC.len()] == OCC_MTU_REPLY {
++                ctx.stats.openvpn_check_replies.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
++            }
+             if plain[OCC.len()] == OCC_EXIT {
+                 bail!("the server ended the session");
+             }
+             return Ok(());
+         }
+-        let Some(ip) = self.decompress(plain) else { return Ok(()) };
++        let Some(ip) = self.decompress(plain) else {
++            ctx.stats.openvpn_bad_framing.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
++            ctx.stats.openvpn_drops.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
++            return Ok(());
++        };
+         if ip.is_empty() {
++            ctx.stats.openvpn_bad_frame.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+             return Ok(());
+         }
+         ctx.stats.record_rx(ip.len());
+         io.to_tun.send(Bytes::from(ip)).await.context("the tunnel interface is gone")?;
++        ctx.stats.openvpn_queued.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+         Ok(())
+     }
+ 
+@@ -388,6 +444,8 @@
+         let payload = self.frame(ip);
+         if self.seal_and_send(&payload).await? {
+             ctx.stats.record_tx(ip.len());
++        } else {
++            ctx.stats.openvpn_send_errors.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+         }
+         Ok(())
+     }
+@@ -401,7 +459,9 @@
+             None => vec![wire::header_byte(wire::DATA_V1, key.key_id)],
+         };
+         let packet = key.data.as_mut().unwrap().seal(&header, payload)?;
+-        self.link.send(&packet).await?;
++        if !self.link.send(&packet).await? {
++            return Ok(false);
++        }
+         self.last_sent = Instant::now();
+         Ok(true)
+     }
+@@ -450,7 +510,7 @@
+     }
+ 
+     /// Tells a UDP server we leave (`explicit-exit-notify`).
+-    async fn exit_notify(&mut self) {
++    pub(crate) async fn exit_notify(&mut self) {
+         if self.link.tcp {
+             return;
+         }
+--- a/crates/vpn-platform/src/tun.rs
++++ b/crates/vpn-platform/src/tun.rs
+@@ -1,4 +1,5 @@
+ use std::sync::Arc;
++use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+ 
+ use bytes::Bytes;
+ use tokio::sync::mpsc;
+@@ -11,6 +12,8 @@
+ 
+ /// A tun interface bridged to an engine through channels.
+ pub struct TunInterface {
++    pub writes: Arc<AtomicU64>,
++    pub write_errors: Arc<AtomicU64>,
+     pub name: String,
+     device: Arc<AsyncDevice>,
+     pumps: Vec<JoinHandle<()>>,
+@@ -140,7 +143,11 @@
+             }
+         })
+     };
++    let writes = Arc::new(AtomicU64::new(0));
++    let write_errors = Arc::new(AtomicU64::new(0));
+     let writer = {
++        let writes = writes.clone();
++        let write_errors = write_errors.clone();
+         let device = device.clone();
+         tokio::spawn(async move {
+             loop {
+@@ -148,8 +155,13 @@
+                     _ = cancel.cancelled() => break,
+                     pkt = to_tun_rx.recv() => match pkt {
+                         Some(pkt) => {
+-                            if let Err(e) = device.send(&pkt).await {
+-                                tracing::warn!("tun write: {e}");
++                            match device.send(&pkt).await {
++                                Ok(n) if n == pkt.len() => { writes.fetch_add(1, Relaxed); }
++                                Ok(_) => { write_errors.fetch_add(1, Relaxed); }
++                                Err(e) => {
++                                    write_errors.fetch_add(1, Relaxed);
++                                    tracing::warn!("tun write: {e}");
++                                }
+                             }
+                         }
+                         None => break,
+@@ -160,7 +172,7 @@
+     };
+ 
+     let io = PacketIo { to_tun: to_tun_tx, from_tun: from_tun_rx };
+-    Ok((TunInterface { name, device, pumps: vec![reader, writer] }, io))
++    Ok((TunInterface { writes, write_errors, name, device, pumps: vec![reader, writer] }, io))
+ }
+ 
+ impl TunInterface {
+--- a/crates/vpn-openvpn/src/reliable.rs
++++ b/crates/vpn-openvpn/src/reliable.rs
+@@ -83,6 +83,11 @@
+         self.resend.then(|| self.in_flight.values().map(|m| m.due).min()).flatten()
+     }
+ 
++    // Message zero is always the reset. A queued reset has not been sent yet.
++    pub fn reset_acknowledged(&self) -> bool {
++        self.next_id > 0 && !self.in_flight.contains_key(&0)
++    }
++
+     pub fn acknowledged(&mut self, ids: &[u32]) {
+         for id in ids {
+             self.in_flight.remove(id);
+--- a/crates/vpn-openvpn/src/control.rs
++++ b/crates/vpn-openvpn/src/control.rs
+@@ -255,7 +255,10 @@
+     pub fn outgoing(&mut self, now: Instant) -> anyhow::Result<Vec<Vec<u8>>> {
+         let mut packets = Vec::new();
+         for key in &mut self.keys {
+-            if key.reset_received {
++            // Match OpenVPN's S_PRE_START: during a server-initiated renegotiation
++            // the peer's reset is not an ACK of our own reset. Keep retransmission
++            // and ACK processing live while waiting to send the first TLS flight.
++            if key.reset_received && key.reliable.reset_acknowledged() {
+                 let mut out = Vec::new();
+                 while key.tls.wants_write() {
+                     key.tls.write_tls(&mut out)?;

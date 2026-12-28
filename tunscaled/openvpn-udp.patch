@@ -1,0 +1,548 @@
+diff -ruN a/crates/vpn-openvpn/src/control.rs b/crates/vpn-openvpn/src/control.rs
+--- a/crates/vpn-openvpn/src/control.rs
++++ b/crates/vpn-openvpn/src/control.rs
+@@ -278,7 +278,7 @@
+                 packets.push(seal(&mut self.wrap, message.opcode, key.key_id, &self.local_sid, &body));
+             }
+             while self.remote_sid.is_some() && key.reliable.has_acks() {
+-                let acks = key.reliable.take_acks(wire::MAX_ACKS);
++                let acks = key.reliable.take_acks(if self.resend { 8 } else { wire::MAX_ACKS });
+                 let body = ControlBody { acks, acked_session: self.remote_sid, ..Default::default() };
+                 packets.push(seal(&mut self.wrap, wire::ACK_V1, key.key_id, &self.local_sid, &body));
+             }
+@@ -473,6 +473,9 @@
+     #[test]
+     fn session_adopted_only_from_a_reset_acknowledging_ours() {
+         let (mut control, _) = control();
++        // The peer can only acknowledge a reset we actually sent.
++        let initial = control.outgoing(Instant::now()).unwrap();
++        assert_eq!(initial.len(), 1);
+         let local = control.local_sid;
+         let spoofed = packet(wire::HARD_RESET_SERVER_V2, [6; 8], None, 0, &[]);
+         assert!(control.receive(&spoofed).unwrap().is_empty());
+@@ -486,11 +489,16 @@
+     #[test]
+     fn data_after_close_notify_is_dropped() {
+         let (mut control, mut server) = control();
++        // The peer can only acknowledge a reset we actually sent.
++        let initial = control.outgoing(Instant::now()).unwrap();
++        assert_eq!(initial.len(), 1);
+         let local = control.local_sid;
+         control.receive(&packet(wire::HARD_RESET_SERVER_V2, SERVER_SID, Some(local), 0, &[])).unwrap();
+         let mut id = 1;
+         while server.is_handshaking() {
+-            server.read_tls(&mut tls_out(&mut control).as_slice()).unwrap();
++            let flight = tls_out(&mut control);
++            assert!(!flight.is_empty(), "handshake made no progress");
++            server.read_tls(&mut flight.as_slice()).unwrap();
+             server.process_new_packets().unwrap();
+             let mut reply = Vec::new();
+             while server.wants_write() {
+diff -ruN a/crates/vpn-openvpn/src/lib.rs b/crates/vpn-openvpn/src/lib.rs
+--- a/crates/vpn-openvpn/src/lib.rs
++++ b/crates/vpn-openvpn/src/lib.rs
+@@ -30,6 +30,7 @@
+ mod control;
+ mod crypto;
+ mod link;
++mod mss;
+ mod options;
+ mod reliable;
+ mod session;
+@@ -152,19 +153,20 @@
+         Ok((username, password))
+     }
+ 
+-    async fn resolve(remote: &OpenVpnRemote) -> anyhow::Result<SocketAddr> {
++    async fn resolve(remote: &OpenVpnRemote) -> anyhow::Result<(SocketAddr, Vec<SocketAddr>)> {
+         let addrs: Vec<SocketAddr> = tokio::net::lookup_host((remote.host.as_str(), remote.port))
+             .await
+             .kind(FailureKind::Unreachable)
+             .with_context(|| format!("cannot resolve {}", remote.host))?
+             .collect();
+-        addrs
++        let selected = addrs
+             .iter()
+             .find(|a| a.is_ipv4())
+             .or(addrs.first())
+             .copied()
+             .with_context(|| format!("{} has no address", remote.host))
+-            .kind(FailureKind::Unreachable)
++            .kind(FailureKind::Unreachable)?;
++        Ok((selected, addrs))
+     }
+ 
+     /// One attempt with one server.
+@@ -174,9 +176,9 @@
+         remote: &OpenVpnRemote,
+         hello: Hello,
+     ) -> anyhow::Result<(Session, TunnelSettings)> {
+-        let addr = Self::resolve(remote).await?;
++        let (addr, peers) = Self::resolve(remote).await?;
+         info!(server = %addr, transport = ?remote.transport, "connecting to the OpenVPN server");
+-        let mut link = link::Link::open(addr, remote.transport, ctx.stats.clone()).await?;
++        let mut link = link::Link::open(addr, peers, remote.transport, ctx.stats.clone()).await?;
+         let tls = tls::setup(&self.profile, ctx.prompter.clone())?;
+         let wrap = crypto::Wrap::new(&self.profile)?;
+         let mut control = Control::new(wrap, tls, tls::server_name(&remote.host), !link.tcp, hello)?;
+diff -ruN a/crates/vpn-openvpn/src/link.rs b/crates/vpn-openvpn/src/link.rs
+--- a/crates/vpn-openvpn/src/link.rs
++++ b/crates/vpn-openvpn/src/link.rs
+@@ -17,7 +17,7 @@
+ const TCP_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+ 
+ enum Sender {
+-    Udp(Arc<UdpSocket>),
++    Udp(Arc<UdpSocket>, SocketAddr),
+     Tcp(tokio::net::tcp::OwnedWriteHalf),
+ }
+ 
+@@ -35,23 +35,24 @@
+ }
+ 
+ impl Link {
+-    pub async fn open(addr: SocketAddr, transport: Transport, stats: Arc<vpn_core::TunnelStats>) -> anyhow::Result<Self> {
++    pub async fn open(addr: SocketAddr, peers: Vec<SocketAddr>, transport: Transport, stats: Arc<vpn_core::TunnelStats>) -> anyhow::Result<Self> {
+         let (tx, received) = mpsc::channel(256);
+         match transport {
+             Transport::Udp => {
+                 let bind: SocketAddr = if addr.is_ipv4() { "0.0.0.0:0" } else { "[::]:0" }.parse().unwrap();
+                 let socket = UdpSocket::bind(bind).await.context("cannot open a UDP socket")?;
+-                socket
+-                    .connect(addr)
+-                    .await
+-                    .kind(FailureKind::Unreachable)
+-                    .with_context(|| format!("cannot reach {addr}"))?;
+                 let socket = Arc::new(socket);
+                 let read = socket.clone();
+                 let reader = tokio::spawn(async move {
+                     let mut buf = vec![0u8; MAX_PACKET];
+                     loop {
+-                        let result = read.recv(&mut buf).await.map(|n| buf[..n].to_vec()).map_err(anyhow::Error::from);
++                        // Match the selected remote's DNS snapshot, including the port.
++                        // A packet never changes the outbound destination.
++                        let result = match read.recv_from(&mut buf).await {
++                            Ok((n, from)) if peers.contains(&from) => Ok(buf[..n].to_vec()),
++                            Ok(_) => continue,
++                            Err(e) => Err(anyhow::Error::from(e)),
++                        };
+                         // A refused datagram (ICMP) is reported, not fatal;
+                         // without a pause it would repeat at once.
+                         let failed = result.is_err();
+@@ -68,7 +69,7 @@
+                         }
+                     }
+                 });
+-                Ok(Self { sender: Sender::Udp(socket), received, reader, tcp: false })
++                Ok(Self { sender: Sender::Udp(socket, addr), received, reader, tcp: false })
+             }
+             Transport::Tcp => {
+                 let stream = tokio::time::timeout(TCP_CONNECT_TIMEOUT, TcpStream::connect(addr))
+@@ -106,9 +107,9 @@
+ 
+     pub async fn send(&mut self, packet: &[u8]) -> anyhow::Result<bool> {
+         match &mut self.sender {
+-            Sender::Udp(socket) => {
++            Sender::Udp(socket, addr) => {
+                 // ICMP errors of earlier datagrams surface here: not fatal.
+-                match socket.send(packet).await {
++                match socket.send_to(packet, *addr).await {
+                     Ok(n) => return Ok(n == packet.len()),
+                     Err(e) => {
+                         tracing::debug!("UDP send: {e}");
+@@ -125,5 +126,29 @@
+             }
+         }
+         Ok(true)
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    #[tokio::test]
++    async fn udp_filters_sources_and_keeps_selected_destination() {
++        let a = UdpSocket::bind("127.0.0.1:0").await.unwrap();
++        let b = UdpSocket::bind("127.0.0.1:0").await.unwrap();
++        let other = UdpSocket::bind("127.0.0.1:0").await.unwrap();
++        let addr = a.local_addr().unwrap();
++        let mut link = Link::open(addr, vec![addr, b.local_addr().unwrap()], Transport::Udp, Arc::default()).await.unwrap();
++        tokio::time::timeout(Duration::from_secs(3), async {
++            let mut buf = [0; 8];
++            assert!(link.send(b"hello").await.unwrap());
++            let (_, local) = a.recv_from(&mut buf).await.unwrap();
++            other.send_to(b"ignore", local).await.unwrap();
++            b.send_to(b"reply", local).await.unwrap();
++            assert_eq!(link.received.recv().await.unwrap().unwrap(), b"reply");
++            assert!(link.send(b"again").await.unwrap());
++            assert_eq!(a.recv_from(&mut buf).await.unwrap(), (5, local));
++            assert_eq!(&buf[..5], b"again");
++        }).await.unwrap();
+     }
+ }
+diff -ruN a/crates/vpn-openvpn/src/mss.rs b/crates/vpn-openvpn/src/mss.rs
+--- a/crates/vpn-openvpn/src/mss.rs
++++ b/crates/vpn-openvpn/src/mss.rs
+@@ -0,0 +1,114 @@
++//! Limit MSS on inner IPv4 SYN and SYN-ACK packets in either direction.
++pub fn clamp(ip: &mut [u8], limit: u16) {
++    if ip.len() < 40
++        || ip[0] >> 4 != 4
++        || ip[9] != 6
++        || u16::from_be_bytes([ip[2], ip[3]]) as usize != ip.len()
++        || u16::from_be_bytes([ip[6], ip[7]]) & 0x3fff != 0
++    {
++        return;
++    }
++    let ihl = usize::from(ip[0] & 15) * 4;
++    if ihl < 20 || ihl + 20 > ip.len() {
++        return;
++    }
++    let tcp = &mut ip[ihl..];
++    let end = usize::from(tcp[12] >> 4) * 4;
++    if tcp[13] & 2 == 0 || end > tcp.len() {
++        return;
++    }
++    let mut i = 20;
++    while i < end {
++        match tcp[i] {
++            0 => break,
++            1 => {
++                i += 1;
++                continue;
++            }
++            _ if i + 1 >= end => break,
++            _ => {}
++        }
++        let len = usize::from(tcp[i + 1]);
++        if len < 2 || i + len > end {
++            break;
++        }
++        if tcp[i] == 2 && len == 4 {
++            let old = u16::from_be_bytes([tcp[i + 2], tcp[i + 3]]);
++            if old > limit {
++                // Incremental TCP checksum update, including unaligned options.
++                let word = |v: u16| if i % 2 == 0 { v } else { v.swap_bytes() };
++                let checksum = u16::from_be_bytes([tcp[16], tcp[17]]);
++                let mut sum = u32::from(!checksum) + u32::from(!word(old)) + u32::from(word(limit));
++                while sum > 0xffff {
++                    sum = (sum & 0xffff) + (sum >> 16);
++                }
++                tcp[16..18].copy_from_slice(&(!(sum as u16)).to_be_bytes());
++                tcp[i + 2..i + 4].copy_from_slice(&limit.to_be_bytes());
++            }
++        }
++        i += len;
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    fn sum(p: &[u8]) -> u32 {
++        p.chunks_exact(2)
++            .map(|w| u32::from(w[0]) * 256 + u32::from(w[1]))
++            .sum::<u32>()
++            % 65535
++    }
++    fn syn() -> [u8; 48] {
++        let mut p = [0; 48];
++        p[0] = 0x45;
++        p[3] = 48;
++        p[9] = 6;
++        p[32] = 0x70;
++        p[33] = 2;
++        p[36] = 0xfe;
++        p[37] = 0x76;
++        p[40..44].copy_from_slice(&[2, 4, 5, 180]);
++        p
++    }
++    #[test]
++    fn adjust_syn_and_syn_ack_preserves_checksum() {
++        for offset in 0..=3 {
++            let mut p = syn();
++            if offset > 0 {
++                p[33] = 0x12;
++            }
++            p[40..].rotate_right(offset);
++            p[40..40 + offset].fill(1);
++            let before = sum(&p);
++            clamp(&mut p, 1360);
++            assert_eq!(p[42 + offset..44 + offset], 1360u16.to_be_bytes());
++            assert_eq!(sum(&p), before);
++            let saved = p;
++            clamp(&mut p, 1400);
++            assert_eq!(p, saved);
++        }
++    }
++    #[test]
++    fn skip_fragments_non_syn_and_invalid_headers() {
++        for (i, v) in [
++            (0, 0x44),
++            (0, 0x65),
++            (3, 47),
++            (6, 32),
++            (7, 1),
++            (9, 17),
++            (32, 0xf0),
++            (33, 16),
++            (40, 0),
++            (41, 0),
++            (41, 9),
++        ] {
++            let mut p = syn();
++            p[i] = v;
++            let saved = p;
++            clamp(&mut p, 1360);
++            assert_eq!(p, saved);
++        }
++    }
++}
+diff -ruN a/crates/vpn-openvpn/src/options.rs b/crates/vpn-openvpn/src/options.rs
+--- a/crates/vpn-openvpn/src/options.rs
++++ b/crates/vpn-openvpn/src/options.rs
+@@ -72,6 +72,11 @@
+ const MAX_ITEMS: usize = 1024;
+ 
+ impl Pushed {
++    // OpenVPN uses fixed MSS = tun-mtu - 40 for a non-default TUN MTU.
++    pub fn tunnel_mtu(&self) -> u16 {
++        self.tun_mtu.map_or(TUNNEL_MTU, |m| m.clamp(576, TUNNEL_MTU))
++    }
++
+     /// Adds one `PUSH_REPLY` message; returns whether more follow
+     /// (`push-continuation 2`).
+     pub fn add(&mut self, message: &str) -> anyhow::Result<bool> {
+@@ -188,7 +193,7 @@
+         let full_tunnel = self.redirect_gateway;
+         Ok(TunnelSettings {
+             address,
+-            mtu: self.tun_mtu.map_or(TUNNEL_MTU, |m| m.clamp(576, TUNNEL_MTU)),
++            mtu: self.tunnel_mtu(),
+             routes,
+             excluded_routes: Vec::new(),
+             full_tunnel,
+diff -ruN a/crates/vpn-openvpn/src/reliable.rs b/crates/vpn-openvpn/src/reliable.rs
+--- a/crates/vpn-openvpn/src/reliable.rs
++++ b/crates/vpn-openvpn/src/reliable.rs
+@@ -12,13 +12,16 @@
+ /// buffers in OpenVPN).
+ const RECEIVE_WINDOW: u32 = 12;
+ const FIRST_TIMEOUT: Duration = Duration::from_secs(2);
+-const MAX_TIMEOUT: Duration = Duration::from_secs(16);
++// Keep doubling throughout the handshake and auth-pending windows.
++// Bound the arithmetic even if an established peer never confirms a message.
++const MAX_TIMEOUT: Duration = Duration::from_secs(u32::MAX as u64);
+ 
+ struct InFlight {
+     opcode: u8,
+     payload: Vec<u8>,
+     due: Instant,
+     timeout: Duration,
++    later_acks: u8,
+ }
+ 
+ pub struct Reliable {
+@@ -28,6 +31,7 @@
+     expected: u32,
+     early: BTreeMap<u32, (u8, Vec<u8>)>,
+     acks: Vec<u32>,
++    recent: Vec<u32>,
+     /// Over TCP nothing is lost: no resend.
+     resend: bool,
+ }
+@@ -48,6 +52,7 @@
+             expected: 0,
+             early: BTreeMap::new(),
+             acks: Vec::new(),
++            recent: Vec::new(),
+             resend,
+         }
+     }
+@@ -60,7 +65,8 @@
+     pub fn due(&mut self, now: Instant) -> Vec<Outgoing> {
+         let mut out = Vec::new();
+         for (id, m) in &mut self.in_flight {
+-            if self.resend && m.due <= now {
++            if self.resend && (m.due <= now || m.later_acks >= 3) {
++                m.later_acks = 0;
+                 m.timeout = (m.timeout * 2).min(MAX_TIMEOUT);
+                 m.due = now + m.timeout;
+                 out.push(Outgoing { id: *id, opcode: m.opcode, payload: m.payload.clone() });
+@@ -73,13 +79,16 @@
+             let id = self.next_id;
+             self.next_id += 1;
+             out.push(Outgoing { id, opcode, payload: payload.clone() });
+-            self.in_flight.insert(id, InFlight { opcode, payload, due: now + FIRST_TIMEOUT, timeout: FIRST_TIMEOUT });
++            self.in_flight.insert(id, InFlight { opcode, payload, due: now + FIRST_TIMEOUT, timeout: FIRST_TIMEOUT, later_acks: 0 });
+         }
+         out
+     }
+ 
+     /// When a resend will be due.
+     pub fn next_due(&self) -> Option<Instant> {
++        if self.resend && self.in_flight.values().any(|m| m.later_acks >= 3) {
++            return Some(Instant::now());
++        }
+         self.resend.then(|| self.in_flight.values().map(|m| m.due).min()).flatten()
+     }
+ 
+@@ -91,6 +100,11 @@
+     pub fn acknowledged(&mut self, ids: &[u32]) {
+         for id in ids {
+             self.in_flight.remove(id);
++            if self.resend && *id < self.next_id {
++                for (_, earlier) in self.in_flight.range_mut(..*id) {
++                    earlier.later_acks = earlier.later_acks.saturating_add(1);
++                }
++            }
+         }
+     }
+ 
+@@ -122,7 +136,18 @@
+ 
+     pub fn take_acks(&mut self, max: usize) -> Vec<u32> {
+         let n = self.acks.len().min(max);
+-        self.acks.drain(..n).collect()
++        let fresh: Vec<_> = self.acks.drain(..n).collect();
++        if !self.resend {
++            return fresh;
++        }
++        // Repeat recent ACKs to cover lost datagrams. Only pending ACKs
++        // trigger a standalone packet, so history cannot cause an ACK loop.
++        for id in fresh.into_iter().rev() {
++            self.recent.retain(|old| *old != id);
++            self.recent.insert(0, id);
++            self.recent.truncate(8);
++        }
++        self.recent.iter().copied().take(max).collect()
+     }
+ }
+ 
+@@ -154,5 +179,55 @@
+         assert!(r.receive(100, 4, b"far".to_vec()).is_empty());
+         assert_eq!(r.take_acks(4), [1, 0]);
+         assert!(!r.has_acks());
++    }
++}
++
++#[cfg(test)]
++mod udp_tests {
++    use super::*;
++
++    #[test]
++    fn repeat_ack_history_without_triggering_standalone_packets() {
++        let mut r = Reliable::new(true);
++        for id in 0..10 { r.receive(id, 4, vec![]); }
++        assert_eq!(r.take_acks(8), [0,1,2,3,4,5,6,7]);
++        assert_eq!(r.take_acks(8), [8,9,0,1,2,3,4,5]);
++        assert!(!r.has_acks());
++        r.receive(2, 4, vec![]);
++        assert_eq!(r.take_acks(4), [2,8,9,0]);
++        assert!(!r.has_acks());
++        assert_eq!(r.take_acks(8), [2,8,9,0,1,3,4,5]);
++    }
++
++    #[test]
++    fn exponential_timeout_does_not_flatten_after_sixteen_seconds() {
++        let start = Instant::now();
++        let mut r = Reliable::new(true);
++        r.push(4, vec![]);
++        for seconds in [0, 2, 6, 14, 30, 62] {
++            let at = start + Duration::from_secs(seconds);
++            if seconds != 0 {
++                assert_eq!(r.next_due(), Some(at));
++                assert!(r.due(at - Duration::from_millis(1)).is_empty());
++            }
++            assert_eq!(r.due(at).len(), 1);
++        }
++    }
++
++    #[test]
++    fn retry_after_three_later_acks_only_on_udp() {
++        let now = Instant::now();
++        for udp in [false, true] {
++            let mut r = Reliable::new(udp);
++            for _ in 0..4 { r.push(4, vec![]); }
++            assert_eq!(r.due(now).len(),4);
++            r.acknowledged(&[1,2]);
++            assert!(r.due(now).is_empty());
++            r.acknowledged(&[3]);
++            let sent = r.due(now);
++            assert_eq!(sent.len(), usize::from(udp));
++            if udp { assert_eq!(sent[0].id,0); }
++            assert!(r.due(now).is_empty());
++        }
+     }
+ }
+diff -ruN a/crates/vpn-openvpn/src/session.rs b/crates/vpn-openvpn/src/session.rs
+--- a/crates/vpn-openvpn/src/session.rs
++++ b/crates/vpn-openvpn/src/session.rs
+@@ -66,13 +66,15 @@
+     last_received: Instant,
+     last_sent: Instant,
+     warned_compressed: bool,
++    max_mss: u16,
+ }
+ 
+-async fn flush(link: &mut Link, control: &mut Control) -> anyhow::Result<()> {
++async fn flush(link: &mut Link, control: &mut Control) -> anyhow::Result<bool> {
++    let mut sent = false;
+     for packet in control.outgoing(Instant::now())? {
+-        link.send(&packet).await?;
++        sent |= link.send(&packet).await?;
+     }
+-    Ok(())
++    Ok(sent)
+ }
+ 
+ /// Runs the control channel until the server's options are all in.
+@@ -244,6 +246,7 @@
+             last_received: now,
+             last_sent: now,
+             warned_compressed: false,
++            max_mss: pushed.tunnel_mtu() - 40,
+         })
+     }
+ 
+@@ -289,7 +292,9 @@
+                 // The owner handles explicit-exit-notify after cancelling the packet loop.
+                 _ = ctx.cancel.cancelled() => return Ok(()),
+             }
+-            flush(&mut self.link, &mut self.control).await?;
++            if flush(&mut self.link, &mut self.control).await? && !self.link.tcp {
++                self.last_sent = Instant::now();
++            }
+         }
+     }
+ 
+@@ -380,7 +385,7 @@
+             }
+             return Ok(());
+         }
+-        let Some(ip) = self.decompress(plain) else {
++        let Some(mut ip) = self.decompress(plain) else {
+             ctx.stats.openvpn_bad_framing.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+             ctx.stats.openvpn_drops.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+             return Ok(());
+@@ -389,6 +394,7 @@
+             ctx.stats.openvpn_bad_frame.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+             return Ok(());
+         }
++        if !self.link.tcp { crate::mss::clamp(&mut ip, self.max_mss); }
+         ctx.stats.record_rx(ip.len());
+         io.to_tun.send(Bytes::from(ip)).await.context("the tunnel interface is gone")?;
+         ctx.stats.openvpn_queued.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+@@ -441,7 +447,11 @@
+     }
+ 
+     async fn send_data(&mut self, ip: &[u8], ctx: &SessionContext) -> anyhow::Result<()> {
+-        let payload = self.frame(ip);
++        let mut plain = ip.to_vec();
++        if !self.link.tcp {
++            crate::mss::clamp(&mut plain, self.max_mss);
++        }
++        let payload = if self.compression == Compression::None { plain } else { self.frame(&plain) };
+         if self.seal_and_send(&payload).await? {
+             ctx.stats.record_tx(ip.len());
+         } else {

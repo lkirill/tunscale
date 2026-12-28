@@ -1,0 +1,61 @@
+#!/bin/bash
+# Local ad-hoc builds only. The installed job never executes a user-writable path.
+set -euo pipefail
+export PATH=/usr/bin:/bin:/usr/sbin:/sbin
+umask 077
+label=net.tunscale.tunscaled
+root=
+owner=(-o root -g wheel)
+if (( EUID != 0 )); then
+    root=${DESTDIR:?Administrator approval required}
+    [[ "$root" = /* && "$root" != / ]] || exit 1
+    owner=()
+fi
+helpers="$root/Library/PrivilegedHelperTools"
+jobs="$root/Library/LaunchDaemons"
+job="$jobs/$label.plist"
+helper="$helpers/$label"
+app=$(cd "$(dirname "$0")/../../.." && pwd -P)
+[[ $# == 2 && $2 =~ ^[0-9]+$ && $2 -ge 501 ]] || exit 1
+unload() {
+    if [[ -z "$root" ]] && launchctl print "system/$label" >/dev/null 2>&1; then
+        launchctl bootout "system/$label"
+    fi
+}
+case "$1" in
+remove)
+    [[ -f "$job" ]] || exit 0
+    unload
+    rm -f "$job" "$helper"
+    ;;
+install)
+    codesign --verify --deep --strict "$app"
+    hash=$(codesign -dv -vvv "$app" 2>&1 | sed -n 's/^CDHash=//p')
+    [[ "$hash" =~ ^[[:xdigit:]]{40}$ ]] || exit 1
+    for dir in "$helpers" "$jobs"; do
+        if [[ ! -d "$dir" ]]; then install -d ${owner[@]+"${owner[@]}"} -m 755 "$dir"; fi
+        [[ ! -L "$dir" && -O "$dir" ]] || exit 1
+    done
+    stage=$(mktemp -d "$helpers/.tunscaled.XXXXXX")
+    trap 'rm -f "$stage/helper" "$stage/job"; rmdir "$stage"' EXIT
+    install ${owner[@]+"${owner[@]}"} -m 755 "$app/Contents/Helpers/tunscaled" "$stage/helper"
+    codesign --verify --strict "$stage/helper"
+    cp "$app/Contents/Library/LaunchDaemons/$label.plist" "$stage/job"
+    plutil -remove BundleProgram "$stage/job"
+    plutil -remove ProgramArguments.0 "$stage/job"
+    plutil -insert ProgramArguments.0 -string "/Library/PrivilegedHelperTools/$label" "$stage/job"
+    plutil -insert ProgramArguments.2 -string "$2" "$stage/job"
+    plutil -insert ProgramArguments.3 -string "$hash" "$stage/job"
+    plutil -lint "$stage/job"
+    chmod 644 "$stage/job"
+    if [[ -z "$root" ]]; then chown root:wheel "$stage/job"; fi
+    unload
+    mv -f "$stage/helper" "$helper"
+    mv -f "$stage/job" "$job"
+    if [[ -z "$root" ]]; then
+        launchctl enable "system/$label"
+        launchctl bootstrap system "$job"
+    fi
+    ;;
+*) exit 1 ;;
+esac

@@ -1,0 +1,14 @@
+Tunscale
+Copyright 2026 Tunscale contributors
+
+Original Tunscale code is licensed under Apache-2.0. Upstream code and
+portions reproduced in patches retain their respective licenses.
+
+This distribution modifies GeiserX/tailscale-rs (BSD-3-Clause, see
+licenses/tailscale-rs) for DERP, macOS routing and DNS, and
+GarageDeveloper/omnitun (MIT, see tunscaled/OMNITUN-LICENSE) for
+OpenVPN diagnostics and transport behavior. See tunscaled/*.patch.
+
+The OpenVPN mark is drawn from Simple Icons (CC0). Tailscale, Headscale
+and OpenVPN names and marks belong to their respective owners. Tunscale
+is an independent project with no affiliation or endorsement implied.

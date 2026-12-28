@@ -1,0 +1,160 @@
+--- a/ts_host_net/src/macos.rs
++++ b/ts_host_net/src/macos.rs
+@@ -460,8 +460,8 @@
+         route: impl Fn(&[String], bool) -> Result<(), HostNetError>,
+     ) {
+         let iface = self.installed_routes.if_name().to_owned();
+-        if let Err(error) =
+-            self.add_again(&iface, route, crate::is_exit_route, crate::is_exit_route)
++        let is_exit = |net: &IpNet| exit_prefixes().any(|n| n == *net);
++        if let Err(error) = self.add_again(&iface, route, is_exit, is_exit)
+         {
+             tracing::warn!(%error, "an exit route is missing");
+         }
+@@ -997,9 +997,37 @@
+     }
+ }
+ 
++// XNU uses the all-zero destination for scoped fallback. A 0/1 or ::/1
++// would capture the physical-interface sockets that keep DERP and UDP alive.
++// Mirror Tunscale Classic's exitPrefixes, leaving 0/8 and ::/16 untouched.
++fn exit_prefixes() -> impl Iterator<Item = IpNet> {
++    (1..=8).map(|n| IpNet::V4(ipnet::Ipv4Net::new_assert(
++        std::net::Ipv4Addr::from(1u32 << (32 - n)), n,
++    ))).chain((1..=16).map(|n| IpNet::V6(ipnet::Ipv6Net::new_assert(
++        std::net::Ipv6Addr::from(1u128 << (128 - n)), n,
++    ))))
++}
++
++fn scoped_routes(routes: &HostRoutes) -> std::borrow::Cow<'_, HostRoutes> {
++    let v4 = routes.routed.iter().any(|n| n.prefix_len() == 0);
++    let v6 = routes.routed_v6.iter().any(|n| n.prefix_len() == 0);
++    if !v4 && !v6 { return std::borrow::Cow::Borrowed(routes); }
++    let mut scoped = routes.clone();
++    if v4 { scoped.routed.retain(|n| n.prefix_len() > 1); }
++    if v6 { scoped.routed_v6.retain(|n| n.prefix_len() > 1); }
++    for net in exit_prefixes() {
++        match net {
++            IpNet::V4(n) if v4 => scoped.routed.push(n),
++            IpNet::V6(n) if v6 => scoped.routed_v6.push(n),
++            _ => {}
++        }
++    }
++    std::borrow::Cow::Owned(scoped)
++}
++
+ impl HostNet for MacOsHostNet {
+     fn apply_routes(&mut self, routes: &HostRoutes) -> Result<(), HostNetError> {
+-        self.apply_routes_with(routes, run_route, run_ifconfig)
++        self.apply_routes_with(&scoped_routes(routes), run_route, run_ifconfig)
+     }
+ 
+     fn apply_dns(&mut self, dns: &HostDns) -> Result<(), HostNetError> {
+@@ -1014,7 +1042,7 @@
+         // Both families: the IPv6 routes go in also when the tailnet has only IPv4.
+         let mut routes = self.installed_routes.installed().to_vec();
+         routes.retain(|net| !self.unsure.contains(net));
+-        crate::has_v4_exit_routes(&routes) && crate::has_v6_exit_routes(&routes)
++        exit_prefixes().all(|n| routes.contains(&n))
+     }
+ 
+     fn restore_exit_routes(&mut self) {
+@@ -1580,6 +1608,46 @@
+         (log.into_inner(), result)
+     }
+ 
++    #[test]
++    fn tunscale_scoped_exit_cycle() {
++        let mut host = TestDir::new().host();
++        let base = HostRoutes {
++            if_name: "utun9".into(),
++            routed: vec!["100.64.0.0/10".parse().unwrap()],
++            ..Default::default()
++        };
++        let mut exit = base.clone();
++        exit.routed.push("0.0.0.0/0".parse().unwrap());
++        exit.routed_v6.push("::/0".parse().unwrap());
++        let plan = scoped_routes(&exit);
++        let nets = crate::expand_all_routes(&plan, true);
++        assert_eq!(nets.len(), 25);
++        let covered = |ip: IpAddr| nets.iter().any(|n| n.contains(&ip));
++        for n in 0..=255u32 {
++            assert_eq!(covered(IpAddr::V4((n << 24).into())), n != 0);
++        }
++        for n in 0..=65535u128 {
++            assert_eq!(covered(IpAddr::V6((n << 112).into())), n != 0);
++        }
++        apply_routes(&mut host, &base, |_| None).1.unwrap();
++        for _ in 0..2 {
++            let (log, ok) = apply_routes(&mut host, &plan, |_| None);
++            ok.unwrap();
++            assert!(host.has_exit_routes());
++            assert_eq!(log.len(), 24);
++            assert!(apply_routes(&mut host, &plan, |_| None).0.is_empty());
++            let (log, ok) = apply_routes(&mut host, &base, |_| None);
++            ok.unwrap();
++            assert_eq!(log.len(), 24);
++            assert!(!host.has_exit_routes());
++        }
++        let (_, failed) = apply_routes(&mut host, &plan, |line| {
++            line.contains("add -inet6 1::/16").then_some("no buffer")
++        });
++        assert!(failed.is_err());
++        assert_eq!(host.installed_routes.installed(), &crate::expand_all_routes(&base, true));
++    }
++
+     /// The node's own IPv6 address goes on before the routes, once. When it changes, the new one
+     /// goes on first, and the IPv6 routes are added again after the old one came off.
+     #[test]
+@@ -1700,6 +1768,7 @@
+             "0.0.0.0/0".parse().unwrap(),
+             "192.0.2.0/24".parse().unwrap(),
+         ];
++        let mut exit = scoped_routes(&exit).into_owned();
+         apply_routes(&mut host, &exit, |_| None).1.unwrap();
+         assert!(host.has_exit_routes());
+ 
+@@ -1709,10 +1778,10 @@
+             Err(HostNetError::Route("File exists".into()))
+         });
+         let log = log.into_inner();
+-        assert_eq!(log.len(), 4, "only the exit routes: {log:?}");
++        assert_eq!(log.len(), 24, "only the exit routes: {log:?}");
+         assert!(host.has_exit_routes());
+ 
+-        for lost in ["0.0.0.0/1", "8000::/1"] {
++        for lost in ["1.0.0.0/8", "8000::/1"] {
+             for error in [
+                 || HostNetError::Route("no buffer".into()),
+                 || HostNetError::Io(io::ErrorKind::WouldBlock.into()),
+@@ -1735,17 +1804,17 @@
+         // The route may still be there after any error, so a clear deletes it. One whose delete fails
+         // does not go in again.
+         let mut cleared = exit.clone();
+-        cleared.routed.remove(0);
++        cleared.routed.truncate(1);
+         cleared.routed_v6.clear();
+         host.restore_exit_routes_with(|_, _| Err(HostNetError::Route("no buffer".into())));
+-        let stuck = |line: &str| line.contains("delete -inet6 ::/1").then_some("no buffer");
++        let stuck = |line: &str| line.contains("delete -inet6 1::/16").then_some("no buffer");
+         let (log, result) = apply_routes(&mut host, &cleared, stuck);
+         assert!(matches!(result, Err(HostNetError::RouteCleanup(_))));
+-        assert_eq!(log.len(), 4, "{log:?}");
++        assert_eq!(log.len(), 24, "{log:?}");
+         assert!(log.iter().all(|line| line.contains("delete")), "{log:?}");
+         let (log, result) = apply_routes(&mut host, &cleared, |_| None);
+         result.unwrap();
+-        assert_eq!(log, ["-n -q delete -inet6 ::/1 -interface utun9"]);
++        assert_eq!(log, ["-n -q delete -inet6 1::/16 -interface utun9"]);
+ 
+         // The old address can take a route along whose delete failed.
+         exit.self_v6 = Some("fd7a::1/128".parse().unwrap());
+@@ -1756,7 +1825,7 @@
+         assert!(!host.has_exit_routes());
+         let (log, result) = apply_routes(&mut host, &exit, |_| None);
+         result.unwrap();
+-        assert!(log.iter().any(|l| l.contains("add -inet6 ::/1")), "{log:?}");
++        assert!(log.iter().any(|l| l.contains("add -inet6 1::/16")), "{log:?}");
+ 
+         // A selection puts back the exit routes, and no subnet that is no longer wanted.
+         host.installed_routes

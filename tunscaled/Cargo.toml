@@ -1,0 +1,31 @@
+[package]
+name = "tunscaled"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+tailscale = { features = ["tun", "tsnet", "network-monitor"], package = "geiserx_tailscale", path = "../build/phase2/tailscale-rs" }
+vpn-core = { path = "../build/phase2/omnitun/crates/vpn-core" }
+vpn-openvpn = { path = "../build/phase2/omnitun/crates/vpn-openvpn" }
+tokio = { version = "1", features = ["full"] }
+tokio-util = "0.7"
+toml = "0.9"
+async-trait = "0.1"
+anyhow = "1"
+bytes = "1"
+hex = "0.4"
+rand = "0.9"
+ring = "0.17"
+zeroize = "1"
+vpn-platform = { path = "../build/phase2/omnitun/crates/vpn-platform" }
+serde = {version = "1", features = ["derive"]}
+serde_json = "1"
+libc = "0.2"
+ipnet = "2"
+[profile.release]
+opt-level = 2
+strip = "symbols"
+
+[build-dependencies]
+cc = "1"

@@ -1,0 +1,108 @@
+--- a/ts_runtime/src/dns_forward_encrypted.rs
++++ b/ts_runtime/src/dns_forward_encrypted.rs
+@@ -788,12 +788,15 @@
+     }
+ }
+ 
+-/// How plain DNS reaches the resolver `ip`: over the overlay, except a resolver on an attached subnet
+-/// past a selected exit node ([`select_dial_transport`]). Go uses the host's network for every
+-/// resolver without a tailnet route; here such a query stays in the overlay, which drops it.
++/// Native TUN mode follows the host route to a configured resolver outside the
++/// tailnet. Never use a host socket for MagicDNS itself or a missing peer.
++/// The live selection still gates both UDP and TCP when an exit is selected.
+ fn udp_transport(view: &DnsView, ip: IpAddr) -> DialTransport {
++    if is_tailscale_ip(ip) || ip.is_unspecified() || ip.is_multicast() {
++        return DialTransport::Overlay;
++    }
+     match select_dial_transport(Some(view), ip) {
+-        Some(DialTransport::Host) if view.exit_node_is_selected() => DialTransport::Host,
++        Some(DialTransport::Host) if view.tun || view.exit_node_is_selected() => DialTransport::Host,
+         _ => DialTransport::Overlay,
+     }
+ }
+@@ -1631,6 +1634,85 @@
+ 
+     use super::*;
+ 
++    #[test]
++    fn tunscale_dns_respects_routes_and_live_exit() {
++        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
++        let public = ip("192.0.2.53");
++        let mut v = DnsView::default();
++        assert_eq!(udp_transport(&v, public), DialTransport::Overlay);
++        v.tun = true;
++        assert_eq!(udp_transport(&v, public), DialTransport::Host);
++        for dst in ["100.100.100.100", "fd7a:115c:a1e0::53", "100.64.0.16", "0.0.0.0"] {
++            assert_eq!(udp_transport(&v, ip(dst)), DialTransport::Overlay);
++        }
++        let mut peers = crate::peer_tracker::PeerDb::default();
++        peers.upsert(&peer(2, "subnet", "100.64.0.20", &["10.20.0.0/24"], false));
++        v.peers = Some(Arc::new(peers));
++        v.accept_routes = true;
++        assert_eq!(udp_transport(&v, ip("10.20.0.53")), DialTransport::Overlay);
++        let (select, rx) = watch::channel(None);
++        v.live_exit_node = Some(rx);
++        select.send_replace(some_exit_node());
++        assert_eq!(udp_transport(&v, public), DialTransport::Overlay);
++        select.send_replace(None);
++        assert_eq!(udp_transport(&v, public), DialTransport::Host);
++    }
++
++    #[tokio::test]
++    async fn tunscale_dns_forwards_to_configured_resolver() {
++        use crate::magic_dns::{decide, Decision};
++        let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
++        let addr = socket.local_addr().unwrap();
++        let mut v = DnsView { tun: true, accept_dns: true, ..Default::default() };
++        v.cfg.resolvers = vec![udp_resolver(&addr.to_string())];
++        let query = a_query();
++        let Some(Decision::Forward { scheduled, upstreams, servfail, .. }) = decide(&v, &query)
++            else { panic!("external query must be forwarded") };
++        let v = Arc::new(v);
++        let (tx, rx) = watch::channel(v.clone());
++        let plan = LivePlan::new(v, rx.clone(), query.clone());
++        let channel = OverlayDialer::Tun(crate::overlay_dialer::TunDialer {
++            iface: watch::channel(None).1, view: rx,
++        });
++        let answer = tokio::spawn(async move {
++            let mut buf = [0; 512];
++            let (n, src) = socket.recv_from(&mut buf).await.unwrap();
++            buf[2] = 0x81;
++            buf[3] = 0x80;
++            socket.send_to(&buf[..n], src).await.unwrap();
++        });
++        let (reply, used) = forward_scheduled(&channel, &scheduled, &upstreams, &query,
++            servfail, ClientTransport::Udp, &plan).await;
++        assert_eq!(reply[3] & 15, 0);
++        assert!(used.contains(&addr));
++        answer.await.unwrap();
++        drop(tx);
++    }
++
++    #[tokio::test]
++    #[ignore = "requires an explicit TUNSCALE_TEST_RESOLVER"]
++    async fn tunscale_dns_live_lookup() {
++        use crate::magic_dns::{decide, Decision};
++        let addr: SocketAddr = std::env::var("TUNSCALE_TEST_RESOLVER").unwrap().parse().unwrap();
++        let mut v = DnsView { tun: true, accept_dns: true, ..Default::default() };
++        v.cfg.resolvers = vec![udp_resolver(&addr.to_string())];
++        let name = ts_dns_wire::Name(vec!["ya".into(), "ru".into()]);
++        let query = ts_dns_wire::encode_query(0x1337, &name, &ts_dns_wire::QType::A, 1);
++        let Some(Decision::Forward { scheduled, upstreams, servfail, .. }) = decide(&v, &query)
++            else { panic!("external query must be forwarded") };
++        let v = Arc::new(v);
++        let (_tx, rx) = watch::channel(v.clone());
++        let plan = LivePlan::new(v, rx.clone(), query.clone());
++        let channel = OverlayDialer::Tun(crate::overlay_dialer::TunDialer {
++            iface: watch::channel(None).1, view: rx,
++        });
++        let (reply, used) = forward_scheduled(&channel, &scheduled, &upstreams, &query,
++            servfail, ClientTransport::Udp, &plan).await;
++        assert_eq!(reply[3] & 15, 0);
++        assert!(u16::from_be_bytes([reply[6],reply[7]]) > 0);
++        assert!(used.contains(&addr));
++    }
++
+     fn udp_resolver(addr: &str) -> DnsResolver {
+         DnsResolver {
+             transport: ResolverTransport::Udp(addr.parse().unwrap()),
