@@ -1,4 +1,4 @@
-name: Release ZIP
+name: Release DMG
 on:
   push:
     tags: ['v*']
@@ -15,19 +15,19 @@ jobs:
         with:
           persist-credentials: false
       - run: rustup toolchain install stable --profile minimal --no-self-update
-      - name: Build, test and verify release ZIP
+      - name: Build, test and verify release DMG
         env:
           RUSTUP_TOOLCHAIN: stable
           TAG: ${{ github.ref_name }}
         run: scripts/release.sh "$TAG"
-      - name: Publish verified ZIP and checksum
+      - name: Publish verified DMG and checksum
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
         shell: bash
         run: |
           set -euo pipefail
-          archive="build/Tunscale-$TAG-macOS-arm64.zip"
+          archive="build/Tunscale-$TAG-macOS-arm64.dmg"
           flags=(--verify-tag --title "Tunscale $TAG" --notes-file RELEASE.md)
           if [[ "$TAG" == *-beta.* ]]; then flags+=(--prerelease); fi
           gh release create "$TAG" "${flags[@]}" "$archive" "$archive.sha256"

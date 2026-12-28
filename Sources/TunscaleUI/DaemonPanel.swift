@@ -167,7 +167,10 @@ public final class DaemonModel {
                 }
                 waitInBackground(model)
             }
-        } catch SetupError.cancelled {} catch { self.error = error.localizedDescription }
+        } catch SetupError.cancelled {} catch {
+            service = await DaemonService.state()
+            self.error = error.localizedDescription
+        }
         busy = false
         model.showPanel()
     }

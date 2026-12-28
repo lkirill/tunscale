@@ -40,13 +40,19 @@ install)
     trap 'rm -f "$stage/helper" "$stage/job"; rmdir "$stage"' EXIT
     install ${owner[@]+"${owner[@]}"} -m 755 "$app/Contents/Helpers/tunscaled" "$stage/helper"
     codesign --verify --strict "$stage/helper"
-    cp "$app/Contents/Library/LaunchDaemons/$label.plist" "$stage/job"
+    # Serialize a new, machine-specific launchd job from the signed template.
+    # A Finder-extracted template carries download metadata that launchd rejects.
+    plutil -convert xml1 -o "$stage/job" "$app/Contents/Library/LaunchDaemons/$label.plist"
     plutil -remove BundleProgram "$stage/job"
     plutil -remove ProgramArguments.0 "$stage/job"
     plutil -insert ProgramArguments.0 -string "/Library/PrivilegedHelperTools/$label" "$stage/job"
     plutil -insert ProgramArguments.2 -string "$2" "$stage/job"
     plutil -insert ProgramArguments.3 -string "$hash" "$stage/job"
     plutil -lint "$stage/job"
+    if xattr -p com.apple.quarantine "$stage/job" >/dev/null 2>&1; then
+        echo "macOS quarantined the service configuration. Installation stopped before replacing the service." >&2
+        exit 1
+    fi
     chmod 644 "$stage/job"
     if [[ -z "$root" ]]; then chown root:wheel "$stage/job"; fi
     unload

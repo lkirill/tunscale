@@ -28,10 +28,20 @@ label=net.tunscale.tunscaled
 job="$tmp/Library/LaunchDaemons/$label.plist"
 helper="$tmp/Library/PrivilegedHelperTools/$label"
 hash() { codesign -dv -vvv "$1" 2>&1 | sed -n 's/^CDHash=//p'; }
-plutil -lint "$app/Contents/Library/LaunchDaemons/$label.plist"
+template="$app/Contents/Library/LaunchDaemons/$label.plist"
+plutil -lint "$template"
+# Simulate archive metadata in the temporary bundle only.
+xattr -w com.apple.quarantine '0181;00000000;;' "$template"
+codesign --verify --deep --strict "$app"
 for step in install update; do
     "$tool" install "$(id -u)"
     cmp "$helper" "$app/Contents/Helpers/tunscaled"
+    [[ "$(xattr -p com.apple.quarantine "$template")" == '0181;00000000;;' ]]
+    if xattr -p com.apple.quarantine "$job" >/dev/null 2>&1; then
+        echo "launchd would reject the generated plist" >&2
+        exit 1
+    fi
+    [[ "$(plutil -extract Label raw -o - "$job")" == "$label" ]]
     [[ "$(plutil -extract ProgramArguments.0 raw -o - "$job")" == "/Library/PrivilegedHelperTools/$label" ]]
     [[ "$(plutil -extract ProgramArguments.1 raw -o - "$job")" == serve-service ]]
     [[ "$(plutil -extract ProgramArguments.2 raw -o - "$job")" == "$(id -u)" ]]

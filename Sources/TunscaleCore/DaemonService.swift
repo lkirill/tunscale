@@ -24,7 +24,9 @@ public enum DaemonService {
         let args = NSDictionary(contentsOfFile: "/Library/LaunchDaemons/" + plist)?["ProgramArguments"] as? [String]
         guard let hash, args == ["/Library/PrivilegedHelperTools/" + label, "serve-service",
                                  String(getuid()), String(hash.dropFirst(7))] else { return .update }
-        return .installed
+        // bootstrap can fail after both files were installed.
+        let registration = await Command.run("/bin/launchctl", ["print", "system/" + label])
+        return registration.status == 0 ? .installed : .update
     }
 
     public static func change(install: Bool) async throws {

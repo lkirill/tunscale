@@ -14,15 +14,15 @@ Test your configuration before depending on it for everyday access.
 
 ## Install from a GitHub Release
 
-1. Download the matching `macOS-arm64.zip` and `.zip.sha256` files from Releases.
+1. Download the matching `macOS-arm64.dmg` and `.dmg.sha256` files from Releases.
    In the download directory, run the following command with the version you downloaded.
 
    ```sh
-   shasum -a 256 -c Tunscale-v0.1.0-beta.1-macOS-arm64.zip.sha256
+   shasum -a 256 -c Tunscale-v0.1.0-beta.2-macOS-arm64.dmg.sha256
    ```
 
 2. Check for **OK**. A checksum detects file changes but cannot identify the publisher.
-   Unzip and move the entire **Tunscale.app** into **Applications**.
+   Open the DMG, drag **Tunscale.app** to **Applications**, eject the disk image, then launch Tunscale from Applications.
 3. The app is ad hoc signed, without Developer ID or notarization. macOS may
    block the first launch. Only if you have verified and trust this copy, follow
    [Apple’s instructions](https://support.apple.com/en-us/102445) for **Privacy &
@@ -76,15 +76,15 @@ scripts/install-app.sh
 ```
 
 The app is written to `build/Tunscale.app`. No developer account is required.
-To reproduce the release checks and create a ZIP and SHA-256 file, run
-`scripts/release.sh v0.1.0-beta.1` from the repository root.
+To reproduce the release checks and create a DMG and SHA-256 file, run
+`scripts/release.sh v0.1.0-beta.2` from the repository root.
 
 ### Release process
 
 Public repositories run checks on pull requests and pushes to main using a
 standard GitHub-hosted macOS runner. A pushed tag matching the version in
-`packaging/Info.plist` (e.g. `v0.1.0-beta.1` or `v0.1.0`) builds and tests
-the app, verifies a ZIP round trip, and publishes the ZIP and checksum.
+`packaging/Info.plist` (e.g. `v0.1.0-beta.2` or `v0.1.0`) builds and tests
+the app, verifies a DMG round trip, and publishes the DMG and checksum.
 Beta tags are marked as prereleases. Restrict release tag creation to maintainers.
 Private repositories skip both jobs.
 
