@@ -146,7 +146,7 @@ impl Lease {
             );
         }
         if !s.dns.servers.is_empty() {
-            let key = format!("State:/Network/Service/net.tunscale.experimental-{name}/DNS");
+            let key = format!("State:/Network/Service/net.tunscale.openvpn-{name}/DNS");
             lease.dns = Some(key.clone());
             scutil(&dns_script(&key, &s.dns))?;
         }

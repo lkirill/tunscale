@@ -67,6 +67,56 @@ async fn apply(device: &tailscale::Device, change: Change) -> Result<()> {
     result.context("Tailscale could not apply the change. Check DNS and routes.")
 }
 
+// Derive a Tailscale device name like the official macOS client: prefer the
+// stable macOS LocalHostName (avoiding transient DHCP hostnames), fall back to
+// gethostname(3), and sanitize to an RFC 1123 DNS label.
+fn sanitize_hostname(raw: &str) -> String {
+    let head = raw.trim().split('.').next().unwrap_or("");
+    let mut out = String::with_capacity(head.len().min(63));
+    let mut prev_dash = false;
+    for ch in head.chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+            prev_dash = false;
+        } else if !out.is_empty() && !prev_dash {
+            out.push('-');
+            prev_dash = true;
+        }
+        if out.len() >= 63 {
+            break;
+        }
+    }
+    while out.ends_with('-') {
+        out.pop();
+    }
+    if out.is_empty() {
+        "tunscale".into()
+    } else {
+        out
+    }
+}
+
+fn default_hostname() -> String {
+    if let Ok(out) = std::process::Command::new("/usr/sbin/scutil")
+        .args(["--get", "LocalHostName"])
+        .output()
+        && out.status.success()
+    {
+        let name = String::from_utf8_lossy(&out.stdout);
+        let sanitized = sanitize_hostname(&name);
+        if sanitized != "tunscale" {
+            return sanitized;
+        }
+    }
+    let mut buf = [0u8; 256];
+    let rc = unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len()) };
+    if rc == 0 {
+        let len = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+        return sanitize_hostname(&String::from_utf8_lossy(&buf[..len]));
+    }
+    "tunscale".into()
+}
+
 pub async fn run(
     mode: Mode,
     mut login: Login,
@@ -78,7 +128,7 @@ pub async fn run(
     let cfg: Settings = if matches!(mode, Mode::Service(..)) {
         Settings {
             control_url: login.control.take().context("control URL required")?,
-            hostname: "tunscale-experimental".into(),
+            hostname: default_hostname(),
             accept_routes: login.routes,
             accept_dns: login.dns,
             lab_peer: None,
@@ -277,4 +327,30 @@ pub async fn run(
         "mesh shutdown timed out"
     );
     outcome
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sanitizes_hostnames_to_dns_labels() {
+        assert_eq!(sanitize_hostname("MacBook-Pro.local\n"), "macbook-pro");
+        assert_eq!(sanitize_hostname("Alex's Mac Studio"), "alex-s-mac-studio");
+        assert_eq!(sanitize_hostname("---foo__bar---"), "foo-bar");
+        assert_eq!(sanitize_hostname("   "), "tunscale");
+        let long = "a".repeat(80);
+        assert_eq!(sanitize_hostname(&long).len(), 63);
+        let dash_at_boundary = format!("{}-b", "a".repeat(62));
+        assert_eq!(sanitize_hostname(&dash_at_boundary), "a".repeat(62));
+    }
+
+    #[test]
+    fn default_hostname_is_valid_dns_label() {
+        let h = default_hostname();
+        assert!(!h.is_empty() && h.len() <= 63);
+        assert!(h.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-'));
+        assert!(!h.starts_with('-') && !h.ends_with('-'));
+        assert_ne!(h, "tunscale-experimental");
+    }
 }

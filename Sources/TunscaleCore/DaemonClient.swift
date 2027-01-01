@@ -184,6 +184,7 @@ public struct RustStatus: Decodable, Sendable {
         let count = [tailscale, openvpn].filter { $0.state == "up" }.count
         if count == 2 { return "2 VPNs connected" }
         if count == 1 { return "1 VPN connected" }
+        if tailscale.state == "waiting" || openvpn.state == "waiting" { return "Waiting for login" }
         if tailscale.active || openvpn.active { return "Connecting…" }
         return "Disconnected"
     }

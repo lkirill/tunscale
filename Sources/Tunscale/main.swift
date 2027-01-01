@@ -42,6 +42,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
     private lazy var panel = MenuPanel(root: PanelView(model: model))
     private let dot = DotView()
+    private var lastDismiss = Date.distantPast
 
     override init() {
         let vpns = VPNList { VPNStore(id: $0, vault: Keychain(), preferences: .standard) }
@@ -63,9 +64,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return await panel.begin() == .OK ? panel.url : nil
         }
         if let button = item.button {
-            button.target = self
-            button.action = #selector(togglePanel)
             button.addSubview(dot)
+            if #available(macOS 27, *) {
+                // The menu bar draws the selected background only for an expanded
+                // interface session; button.highlight(true) has no visible effect.
+                item.expandedInterfaceDelegate = self
+                panel.statusClickDismisses = true
+                panel.onDismiss = { [weak self] in
+                    self?.lastDismiss = Date()
+                    self?.item.expandedInterfaceSession?.cancel()
+                }
+            } else {
+                button.target = self
+                button.action = #selector(togglePanel)
+                button.sendAction(on: .leftMouseDown)
+            }
         }
         model.showPanel = { [weak self] in self?.showPanel(fresh: false) }
         trackIcon()
@@ -105,6 +118,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         panel.show(below: button)
     }
 
+}
+
+@available(macOS 27, *)
+extension AppDelegate: @preconcurrency NSStatusItemExpandedInterfaceDelegate {
+    func statusItem(_ statusItem: NSStatusItem, didBegin session: NSStatusItemExpandedInterfaceSession) {
+        // A second click closes the panel. Its mouse-down may also reach the menu bar,
+        // which then begins a new session right after the panel has closed.
+        if panel.isVisible { return panel.dismiss() }
+        if Date().timeIntervalSince(lastDismiss) < 0.4 { return session.cancel() }
+        showPanel(fresh: true)
+        if !panel.isVisible { session.cancel() }
+    }
+
+    func statusItemDidEndExpandedInterfaceSession(_ statusItem: NSStatusItem, animated: Bool) {
+        if panel.isVisible { panel.dismiss() }
+    }
 }
 
 /// The coloured dot over the template icon. Lets clicks through to the button.

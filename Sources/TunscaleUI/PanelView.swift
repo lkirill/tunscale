@@ -251,7 +251,7 @@ struct VPNPage: View {
             }
             if model.confirmingVPNRemoval {
                 Divider()
-                Text("This disconnects the VPN and deletes its configuration and saved login. Your .ovpn file stays.")
+                Text("This deletes the profile configuration and saved login. Your .ovpn file stays.")
                     .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 HStack {
                     Spacer()
@@ -260,7 +260,7 @@ struct VPNPage: View {
                 }
             } else {
                 PanelSection(title: "Configuration") {
-                    PanelAction(title: "Replace File…", symbol: "doc.badge.arrow.up") { Task { await model.addVPN(replacing: id) } }
+                    PanelAction(title: "Replace file…", symbol: "doc.badge.arrow.up") { Task { await model.addVPN(replacing: id) } }
                     PanelAction(title: "Remove…", symbol: "trash", destructive: true) { model.confirmingVPNRemoval = true }
                 }
                 .disabled(model.daemon.busy || (model.daemon.status?.openvpn.active == true && model.daemon.status?.openvpn.profile == id))

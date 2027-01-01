@@ -180,7 +180,7 @@ public final class DaemonModel {
     package var status: RustStatus?
     var busy = false
     var error: String?
-    private let serverKey = "experimental.controlServer"
+    private let serverKey = "tunscaled.controlServer"
     private let profileKey = "tunscaled.profile"
     var server = ""
     var serverDraft = ""
@@ -222,7 +222,8 @@ public final class DaemonModel {
         error = nil
         profiles = model.vpns
         server = prepared.tailscale.controlServer ?? ControlServer.preferred(
-            saved: defaults.string(forKey: serverKey), fallback: defaults.string(forKey: "controlServer") ?? "")
+            saved: defaults.string(forKey: serverKey) ?? defaults.string(forKey: "experimental.controlServer"),
+            fallback: defaults.string(forKey: "controlServer") ?? "")
         routes = prepared.tailscale.accept_routes ?? defaults.bool(forKey: "tunscaled.routes")
         dns = prepared.tailscale.accept_dns ?? defaults.bool(forKey: "tunscaled.dns")
         profile = ""
@@ -516,7 +517,7 @@ struct DaemonPanel: View {
                         model.query = ""
                         rust.selectedPeer = nil
                         rust.screen = .devices
-                    }
+                    }.disabled(!up)
                 }.padding(.horizontal, 6).padding(.vertical, 3)
             }
             if status.tailscale.exitUnavailable {
@@ -765,6 +766,10 @@ struct DaemonPanel: View {
         HStack {
             Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
             TextField("Find devices by name or IP", text: $model.query).textFieldStyle(.plain)
+            if !model.query.isEmpty {
+                Button { model.query = "" } label: { Image(systemName: "xmark.circle.fill") }
+                    .buttonStyle(.plain).accessibilityLabel("Clear search")
+            }
         }.padding(7).background(.secondary.opacity(0.09), in: .rect(cornerRadius: 9)).padding(.horizontal, 5)
         let peers = (status.tailscale.peers ?? []).filter {
             $0.matches(model.query)

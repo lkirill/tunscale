@@ -359,7 +359,7 @@ impl Drop for SocketGuard {
 async fn serve(mode: Mode, uid: u32) -> Result<()> {
     ensure!(
         (uid == 0) == mode.native(),
-        "only serve-vm requires root; normal modes must run unprivileged"
+        "only serve-vm and serve-service require root; normal modes must run unprivileged"
     );
     ensure!(
         std::env::var("TS_RS_EXPERIMENT").as_deref() == Ok("this_is_unstable_software"),

@@ -197,7 +197,7 @@ async fn negotiate(
                 _ = wake.notified() => return Err(FreshLogin(ctx.name.clone()).into()),
                 _ = tokio::time::sleep(Duration::from_secs(1)) => {
                     if view.lock().unwrap()["state"] != "waiting" { budget -= 1; }
-                    ensure!(budget > 0, "OpenVPN timeout");
+                    ensure!(budget > 0, "OpenVPN server did not respond in time");
                 }
             }
         }

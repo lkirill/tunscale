@@ -10,6 +10,10 @@ package final class MenuPanel: NSPanel {
     private var outsideClick: Any?
     private var localClick: Any?
     private weak var button: NSStatusBarButton?
+    /// Called once each time a visible panel closes, whatever closed it.
+    package var onDismiss: (() -> Void)?
+    /// Close on a click on the status button. Set when no button action toggles the panel.
+    package var statusClickDismisses = false
 
     package init<Content: View>(root: Content) {
         super.init(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel],
@@ -67,40 +71,80 @@ package final class MenuPanel: NSPanel {
         makeKeyAndOrderFront(nil)
         button?.highlight(true)
         let clicks: NSEvent.EventTypeMask = [.leftMouseDown, .rightMouseDown, .otherMouseDown]
-        outsideClick = NSEvent.addGlobalMonitorForEvents(matching: clicks) { [weak self] _ in
-            self?.dismiss()
+        outsideClick = NSEvent.addGlobalMonitorForEvents(matching: clicks) { [weak self] event in
+            self?.dismissUnlessStatusClick(event)
         }
         localClick = NSEvent.addLocalMonitorForEvents(matching: clicks) { [weak self] event in
+            // Swallow the closing click so that the button does not start a new session.
+            if let self, self.statusClickDismisses, event.type == .leftMouseDown, self.isStatusClick() {
+                self.dismiss()
+                return nil
+            }
             if let self, event.window !== self, event.window !== self.button?.window,
                event.window?.parent !== self, (event.window?.level ?? .normal) < self.level {
-                self.dismiss()
+                self.dismissUnlessStatusClick(event)
             }
             return event
         }
     }
 
+    // A menu bar click can arrive without the button's window. Let its action
+    // toggle the panel before any outside-click handler changes visibility.
+    private func dismissUnlessStatusClick(_ event: NSEvent) {
+        if event.type == .leftMouseDown, !statusClickDismisses, isStatusClick() { return }
+        dismiss()
+    }
+
+    private func isStatusClick() -> Bool {
+        guard let button, let window = button.window else { return false }
+        return window.convertToScreen(button.convert(button.bounds, to: nil)).contains(NSEvent.mouseLocation)
+    }
+
     // The accessory app has no Edit menu to dispatch these commands.
-    // Keep paste and selection in AppKit's focused field editor.
+    // Keep standard text editing shortcuts in AppKit's focused field editor.
     package override func performKeyEquivalent(with event: NSEvent) -> Bool {
         guard event.type == .keyDown,
-              event.modifierFlags.intersection([.command, .control, .option, .shift]) == .command,
-              let editor = firstResponder as? NSTextView, editor.isFieldEditor, editor.isEditable else {
+              let editor = firstResponder as? NSTextView, editor.isFieldEditor else {
             return super.performKeyEquivalent(with: event)
         }
-        switch event.charactersIgnoringModifiers?.lowercased() {
-        case "v", "м":
-            editor.paste(nil)
-        case "a", "ф":
-            editor.selectAll(nil)
-        default:
-            return super.performKeyEquivalent(with: event)
+        let mods = event.modifierFlags.intersection([.command, .control, .option, .shift])
+        let key = event.charactersIgnoringModifiers?.lowercased()
+        if mods == .command {
+            switch key {
+            case "c", "с":
+                editor.copy(nil)
+                return true
+            case "a", "ф":
+                editor.selectAll(nil)
+                return true
+            case "v", "м":
+                guard editor.isEditable else { return super.performKeyEquivalent(with: event) }
+                editor.paste(nil)
+                return true
+            case "x", "ч":
+                guard editor.isEditable else { return super.performKeyEquivalent(with: event) }
+                editor.cut(nil)
+                return true
+            case "z", "я":
+                guard editor.isEditable else { return super.performKeyEquivalent(with: event) }
+                editor.undoManager?.undo()
+                return true
+            default:
+                return super.performKeyEquivalent(with: event)
+            }
         }
-        return true
+        if mods == [.command, .shift], editor.isEditable, key == "z" || key == "я" {
+            editor.undoManager?.redo()
+            return true
+        }
+        return super.performKeyEquivalent(with: event)
     }
 
     package override func cancelOperation(_ sender: Any?) { dismiss() }
 
     package func dismiss() {
+        let wasVisible = isVisible
+        defer { if wasVisible { onDismiss?() } }
         if let outsideClick { NSEvent.removeMonitor(outsideClick) }
         if let localClick { NSEvent.removeMonitor(localClick) }
         outsideClick = nil
